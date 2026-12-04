@@ -81,6 +81,7 @@ import src.api.hubspot_routes
 import src.api.paypal_routes
 import src.api.canva_routes
 import src.api.integrations_routes
+import src.bee.rotas
 
 # Add the root directory to PYTHONPATH
 root_dir = Path(__file__).parent.parent
@@ -292,6 +293,7 @@ app.include_router(paypal_callback_router, prefix=API_PREFIX)
 app.include_router(canva_router, prefix=API_PREFIX)
 app.include_router(canva_callback_router, prefix=API_PREFIX)
 app.include_router(integrations_router, prefix=API_PREFIX)
+app.include_router(src.bee.rotas.router, prefix=API_PREFIX)
 
 # System routes (health and ready) - without API prefix for Kubernetes compatibility
 app.include_router(system_router)
