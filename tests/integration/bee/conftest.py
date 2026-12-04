@@ -47,6 +47,12 @@ BIA = {"user_id": "44444444-4444-4444-4444-444444444444", "name": "Bia Atendente
 ROBO = {"agent_id": "55555555-5555-5555-5555-555555555555", "agent_name": "Robô", "is_agent_bot": True}
 PESSOAS = {"tok-admin": ADMIN, "tok-dona": DONA, "tok-ana": ANA, "tok-bia": BIA, "tok-robo": ROBO}
 
+# a conversa do `mundo`: com a loja 55 vinculada, e outra com um contato ainda sem vínculo
+CONVERSA = "aaaaaaaa-0000-4000-8000-000000000001"
+CONVERSA_SEM_VINCULO = "aaaaaaaa-0000-4000-8000-000000000002"
+CONTATO = "cccccccc-0000-4000-8000-000000000001"
+CONTATO_SEM_VINCULO = "cccccccc-0000-4000-8000-000000000002"
+
 
 def cab(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
@@ -255,7 +261,8 @@ def crm() -> CrmFalso:
 @pytest.fixture
 def ctx(fabrica, clientes, relogio, crm):
     c = ContextoBee(fabrica=fabrica, criar_cliente=clientes, agora=relogio, dormir=Esperas(),
-                    crm=lambda p: CrmEvo(p, CrmFalso.BASE, transporte=httpx.MockTransport(crm)))
+                    crm=lambda p: CrmEvo(p, CrmFalso.BASE, transporte=httpx.MockTransport(crm)),
+                    ia=lambda s, cfg: None)   # sem IA; os testes da IA trocam por uma de mentira
     contexto_mod.trocar(c)
     yield c
     contexto_mod.trocar(None)
@@ -281,6 +288,27 @@ def configurar(fabrica, **campos) -> None:
 @pytest.fixture
 def configurada(fabrica, ctx):
     configurar(fabrica)
+
+
+@pytest.fixture
+def mundo(bee, crm, configurada):
+    """Uma loja (55) e um entregador (123) na Bee, um pedido de hoje e a conversa com a loja vinculada no CRM."""
+    bee.com_entregador("123")
+    bee.com_loja("55")
+    bee.com_pedido("73190412", status="25", created_at="2026-12-03T12:02:00.000000Z",
+                   dates={"created_at": "2026-12-03T12:02:00.000000Z", "accepted_at": "2026-12-03T12:05:00.000000Z",
+                          "arrival_at_origin": "2026-12-03T12:20:00.000000Z", "released_at": None},
+                   total_merchant_value=1395, total_deliveryman_value=750, distance=3400,
+                   waypoints=[{"position": 2, "type": "delivery", "client_name": "Cliente Final Secreto",
+                               "client_phone": "85911112222", "description": "Rua Secreta, 99"},
+                              {"position": 1, "type": "pickup", "arrival": "2026-12-03T12:20:00.000000Z"}],
+                   customer_name="Cliente Final Secreto", customer_phone="85911112222",
+                   codes={"finalization": "FIM-XQ7Z", "release": "LIB-XQ7Z"})
+    crm.com_contato(CONTATO, "Farmácia Vida", custom={"bee_tipo": "loja", "bee_id": "55"})
+    crm.com_conversa(CONVERSA, CONTATO, assignee_id=ANA["user_id"])
+    crm.com_contato(CONTATO_SEM_VINCULO, "Mercadinho Sol", telefone="+5585999990000")
+    crm.com_conversa(CONVERSA_SEM_VINCULO, CONTATO_SEM_VINCULO, ultima=1764760000)
+    return bee
 
 
 def criar_app() -> FastAPI:

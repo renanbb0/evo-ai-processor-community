@@ -30,7 +30,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from src.bee import chamadas, comandos, config, crm, leituras
+from src.bee import chamadas, comandos, config, crm, ia, leituras
 from src.bee import formato as f
 from src.bee.config import iso
 from src.bee.contexto import ContextoBee, Pessoa
@@ -43,7 +43,7 @@ log = logging.getLogger("src.bee")
 
 LIMITE_TITULO = 80
 LIMITE_PERGUNTA = 1000
-MAX_TURNOS_DE_MEMORIA = 6
+MAX_TURNOS_DE_MEMORIA = ia.MAX_TURNOS_DE_MEMORIA
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 SEM_BEE = ("A ligação com a Bee ainda não foi feita. Quem administra o CRM configura em Configurações › "
            "Integrações › Bee Delivery; depois disso eu consigo consultar.")
@@ -233,14 +233,17 @@ def _exemplos(na_conversa: bool, quantos: int = 5) -> list[str]:
     return (prontas + ["ajuda"])[:quantos]
 
 
+def _aguardando(x: Execucao) -> bool:
+    return x.acao is not None and getattr(x.acao, "situacao", None) == "aguardando_confirmacao"
+
+
 def _de_resultado(entendimento: str, x: Execucao, r: Resultado) -> Desfecho:
-    aguardando = x.acao is not None and getattr(x.acao, "situacao", None) == "aguardando_confirmacao"
-    return Desfecho(entendimento, "acao_proposta" if aguardando else "respondida", r.texto, r.blocos, r.sugestoes)
+    return Desfecho(entendimento, "acao_proposta" if _aguardando(x) else "respondida", r.texto, r.blocos, r.sugestoes)
 
 
-def _ia_disponivel(cfg: config.ConfigBee) -> bool:
-    """A IA do agente chega no passo seguinte; por ora o agente entende só os pedidos diretos."""
-    return False
+def _ia_disponivel(s: Session, ctx: ContextoBee, cfg: config.ConfigBee) -> Any | None:
+    """A IA da configuração (chave guardada no processador, ativa, e modelo), ou None. Não chama a IA."""
+    return ia.obter(s, ctx, cfg)
 
 
 def _sessao_existente(s: Session, pessoa: Pessoa, sessao_id: str,
@@ -295,15 +298,25 @@ async def perguntar(s: Session, ctx: ContextoBee, pessoa: Pessoa, *, texto: str,
                              id_bee=contato.id_bee if contato is not None else None,
                              pedido_em_foco=_pedido_em_foco(s, conversation_id))
     entendido = comandos.interpretar(texto, cctx)
+    ia_agente = _ia_disponivel(s, ctx, cfg)
+    # Havendo IA, o pedido direto só responde sozinho quando explica a frase inteira. Numa frase livre que apenas
+    # contém "pedidos" ou "cadastro", o que o código achou é um palpite: a IA tenta primeiro.
+    palpite = (ia_agente is not None and isinstance(entendido, comandos.Comando)
+               and comandos.frase_livre(texto, entendido))
+    # Numa sessão com perguntas anteriores, "e ontem?", "e o 731880?" continuam o assunto: havendo IA, ela decide
+    # com a memória da sessão, mesmo que o código ache um pedido direto na frase.
+    if ia_agente is not None and anteriores and isinstance(entendido, comandos.Comando) \
+            and texto.lower().startswith(("e ", "e,")):
+        palpite = True
     try:
         if isinstance(entendido, comandos.Acao):
-            avisar("Preparando a ação para você confirmar")
+            avisar(ia.descrever("propor_acao", {}))
             d = _de_resultado("comando", x, await _propor(x, entendido.tipo, entendido.parametros))
-        elif isinstance(entendido, comandos.Comando):
-            avisar(descrever(entendido.ferramenta, entendido.argumentos))
+        elif isinstance(entendido, comandos.Comando) and not palpite:
+            avisar(ia.descrever(entendido.ferramenta, entendido.argumentos))
             d = _de_resultado("comando", x, await executar(x, entendido.ferramenta, entendido.argumentos))
         else:
-            d = _sem_comando(entendido, cctx)
+            d = await _sem_comando(x, texto, cctx, entendido, ia_agente, anteriores, avisar)
     except PedidoInvalido as e:
         d = Desfecho("comando" if entendido is not None else "nenhum", "precisa_de_mais", e.mensagem, [],
                      _exemplos(cctx.na_conversa, 3) if not isinstance(entendido, comandos.Acao) else [])
@@ -312,9 +325,36 @@ async def perguntar(s: Session, ctx: ContextoBee, pessoa: Pessoa, *, texto: str,
     return _guardar(s, ctx, pessoa, sessao, x, texto, d, inicio)
 
 
-def _sem_comando(entendido: comandos.Esclarecer | None, cctx: comandos.Contexto) -> Desfecho:
+async def _sem_comando(x: Execucao, texto: str, cctx: comandos.Contexto,
+                       entendido: comandos.Comando | comandos.Esclarecer | None, ia_agente: Any | None,
+                       anteriores: list[tuple[str, str, list[dict] | None]],
+                       avisar: Callable[[str], None]) -> Desfecho:
+    """O código não entendeu, ficou em dúvida ou só tem um palpite: a IA tenta, se houver; senão, vale o palpite
+    ou o agente diz o que entende."""
+    aviso = ""
+    if ia_agente is not None:
+        x.limite = x.cfg.leituras_com_ia
+        try:
+            resposta, blocos, sugestoes = await ia.responder(x, ia_agente, texto, cctx, executar,
+                                                             anteriores=anteriores, aviso=avisar)
+            return Desfecho("ia", "acao_proposta" if _aguardando(x) else "respondida", resposta, blocos, sugestoes)
+        except ia.ErroIAParcial as e:
+            # já havia leituras feitas: elas não se perdem, a pessoa vê o que foi lido
+            log.warning("a IA parou no meio de uma pergunta do agente: %s", e.mensagem)
+            return Desfecho("ia", "acao_proposta" if _aguardando(x) else "falhou",
+                            f"A IA parou no meio ({e.mensagem}). Mostro abaixo o que eu já tinha lido; pergunte de "
+                            "novo para eu terminar a análise.", e.blocos, e.sugestoes or _exemplos(cctx.na_conversa, 3))
+        except ia.ErroIA as e:
+            log.warning("o agente ficou sem a IA nesta pergunta: %s", e.mensagem)
+            aviso = f" (A IA não respondeu agora: {e.mensagem})"
+    if isinstance(entendido, comandos.Comando):   # a IA não respondeu: vale o que o código entendeu da frase
+        avisar(ia.descrever(entendido.ferramenta, entendido.argumentos))
+        return _de_resultado("comando", x, await executar(x, entendido.ferramenta, entendido.argumentos))
     if entendido is not None:
         return Desfecho("comando", "precisa_de_mais", entendido.texto, [], entendido.sugestoes)
+    if ia_agente is not None:
+        return Desfecho("nenhum", "falhou", "Não consegui responder agora." + aviso + " Os pedidos diretos "
+                        "continuam funcionando; veja os exemplos.", [], _exemplos(cctx.na_conversa))
     return Desfecho("nenhum", "nao_entendida",
                     "Não entendi esse pedido. Sem a IA ligada eu entendo pedidos diretos, como os exemplos abaixo. "
                     "Quem administra o CRM liga a IA em Configurações › Integrações › Bee Delivery.",
@@ -352,35 +392,6 @@ def _guardar(s: Session, ctx: ContextoBee, pessoa: Pessoa, sessao: SessaoAgente 
     s.add(p)
     s.commit()
     return p
-
-
-def descrever(nome: str, a: dict) -> str:
-    """A linha de progresso que a tela mostra enquanto a leitura acontece."""
-    def n(chave: str) -> str:
-        return str(a.get(chave) or "").strip()
-
-    textos = {
-        "bee_pedido": lambda: f"Lendo o pedido {n('codigo')} na Bee",
-        "bee_pedidos": lambda: "Procurando pedidos" + (f" do entregador {n('entregador_id')}" if n("entregador_id")
-                                                       else "") + (f" da loja {n('loja_id')}" if n("loja_id") else "")
-        + " na Bee",
-        "bee_entregador": lambda: f"Lendo o cadastro do entregador {n('id')}",
-        "bee_buscar_entregadores": lambda: "Procurando o entregador na Bee",
-        "bee_loja": lambda: f"Lendo o cadastro da loja {n('id')}",
-        "bee_buscar_lojas": lambda: "Procurando a loja na Bee",
-        "bee_anotacoes": lambda: f"Lendo as anotações {'da loja' if n('alvo') == 'loja' else 'do entregador'} "
-                                 f"{n('id')}",
-        "bee_colmeias": lambda: "Lendo as colmeias",
-        "bee_franquias": lambda: "Lendo as franquias da chave",
-        "crm_resumo": lambda: "Olhando o atendimento no CRM",
-        "crm_buscar_contato": lambda: "Procurando o contato no CRM",
-        "crm_ler_conversa": lambda: "Lendo as mensagens do contato",
-        "crm_vincular": lambda: "Conferindo o cadastro para vincular",
-        "propor_acao": lambda: "Preparando a ação para você confirmar",
-        "ajuda": lambda: "Separando os exemplos",
-        "fora_do_alcance": lambda: "Conferindo o que dá para fazer pelo CRM",
-    }
-    return textos.get(nome, lambda: "Consultando")()
 
 
 # ====================================================================== saída (nenhuma chama a Bee nem o CRM)
@@ -443,7 +454,7 @@ def obter_sessao(s: Session, *, user_id: str, sessao_id: str) -> dict:
 def estado(s: Session, ctx: ContextoBee) -> dict:
     """O que o agente consegue fazer agora. Tirado da configuração e do registro de chamadas: não chama a Bee."""
     cfg = config.carregar(s)
-    tem_ia = _ia_disponivel(cfg)
+    tem_ia = _ia_disponivel(s, ctx, cfg) is not None
     return {
         "bee": chamadas.estado(s, cfg, ctx.agora()),
         "ia": {"disponivel": tem_ia, "modelo": cfg.ia_modelo if tem_ia else None},

@@ -13,41 +13,17 @@ from src.bee.leituras import Execucao, Falha
 from src.bee.modelos import AcaoBee, ChamadaBee, PerguntaAgente
 from src.bee.simulado import FRANQUIA_B, bee_fora_do_ar
 
-from .conftest import ADMIN, ANA, BIA, cab, configurar, dados, erro
+from .conftest import (ADMIN, ANA, BIA, CONTATO, CONTATO_SEM_VINCULO, CONVERSA, CONVERSA_SEM_VINCULO, cab,
+                       configurar, dados, erro)
 
 pytestmark = pytest.mark.asyncio
 
 URL = "/api/v1/bee/agente/perguntas"
-CONVERSA = "aaaaaaaa-0000-4000-8000-000000000001"
-CONVERSA_SEM_VINCULO = "aaaaaaaa-0000-4000-8000-000000000002"
-CONTATO = "cccccccc-0000-4000-8000-000000000001"
-CONTATO_SEM_VINCULO = "cccccccc-0000-4000-8000-000000000002"
 SEGREDOS_DO_CLIENTE = ("Cliente Final Secreto", "85911112222", "Rua Secreta", "FIM-XQ7Z", "LIB-XQ7Z")
 CHAVES_DA_PERGUNTA = ["id", "sessao_id", "texto", "conversation_id", "contato", "pedida_por", "pedida_em",
                       "entendimento", "situacao", "resposta", "blocos", "sugestoes", "acao", "enriquecimento",
                       "leituras_bee", "duracao_ms"]
 CHAVES_DO_BLOCO = {"tipo", "titulo", "subtitulo", "selo", "campos", "colunas", "linhas", "rodape", "referencia"}
-
-
-@pytest.fixture
-def mundo(bee, crm, configurada):
-    """Uma loja (55) e um entregador (123) na Bee, um pedido de hoje e a conversa com a loja vinculada no CRM."""
-    bee.com_entregador("123")
-    bee.com_loja("55")
-    bee.com_pedido("73190412", status="25", created_at="2026-12-03T12:02:00.000000Z",
-                   dates={"created_at": "2026-12-03T12:02:00.000000Z", "accepted_at": "2026-12-03T12:05:00.000000Z",
-                          "arrival_at_origin": "2026-12-03T12:20:00.000000Z", "released_at": None},
-                   total_merchant_value=1395, total_deliveryman_value=750, distance=3400,
-                   waypoints=[{"position": 2, "type": "delivery", "client_name": "Cliente Final Secreto",
-                               "client_phone": "85911112222", "description": "Rua Secreta, 99"},
-                              {"position": 1, "type": "pickup", "arrival": "2026-12-03T12:20:00.000000Z"}],
-                   customer_name="Cliente Final Secreto", customer_phone="85911112222",
-                   codes={"finalization": "FIM-XQ7Z", "release": "LIB-XQ7Z"})
-    crm.com_contato(CONTATO, "Farmácia Vida", custom={"bee_tipo": "loja", "bee_id": "55"})
-    crm.com_conversa(CONVERSA, CONTATO, assignee_id=ANA["user_id"])
-    crm.com_contato(CONTATO_SEM_VINCULO, "Mercadinho Sol", telefone="+5585999990000")
-    crm.com_conversa(CONVERSA_SEM_VINCULO, CONTATO_SEM_VINCULO, ultima=1764760000)
-    return bee
 
 
 async def perguntar(api, texto, conversa=None, token="tok-ana", sessao=None, status=201):
