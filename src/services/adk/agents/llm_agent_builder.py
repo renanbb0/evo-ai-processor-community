@@ -47,6 +47,7 @@ from src.services.adk.tool_builder import ToolBuilder
 from src.services.adk.mcp_service import MCPService
 from src.utils.schema_utils import json_schema_to_pydantic, validate_output_schema
 from google.adk.models.llm_response import LlmResponse
+from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -184,6 +185,109 @@ def _pipeline_tool_instruction(rules_text: List[str]) -> str:
         "Only use a stage listed above: never invent a stage name or id. If no stage's "
         "description matches the situation, leave the card where it is."
     )
+
+
+# Bee · Lições da IA. The CRM keeps, in its `ai_lessons` table, the lessons the
+# team approved from the conversations it handled. Agents with
+# `config.bee_use_lessons` get the active ones in their text; the text is rebuilt
+# on every message, so an approval is live on the next message.
+TEAM_LESSONS_MAX_CHARS = 60_000
+
+_ACTIVE_TEAM_LESSONS_SQL = sql_text(
+    "SELECT subject, situation, guidance, model_answer "
+    "FROM ai_lessons WHERE state = 'active' "
+    "ORDER BY subject, created_at, id"
+)
+
+
+def _clean_lesson_text(value: Any) -> str:
+    """Lesson text made safe for the agent instruction.
+
+    Braces are dropped, not escaped: ADK fills every ``{name}`` of the
+    instruction from session state at run time and raises KeyError for an
+    unknown name, so a lesson saying "{nome}" would break every answer of the
+    agent. ``<`` and ``>`` are escaped so a lesson cannot close its block.
+    """
+    text = "" if value is None else str(value)
+    text = text.replace("{", "").replace("}", "")
+    return text.replace("<", "&lt;").replace(">", "&gt;").strip()
+
+
+def _format_team_lessons(rows: List[Dict[str, Any]]) -> str:
+    """Render the approved team lessons as the ``<licoes_da_equipe>`` block.
+
+    Returns "" when there is nothing to add, so the agent keeps exactly the text
+    it had without lessons. Rows keep the given order (the reader sorts them).
+    Lessons stop being added once their text -- situation + guidance + model
+    answer, counted as stored, like the CRM's limit -- would pass
+    TEAM_LESSONS_MAX_CHARS.
+    """
+    rows = list(rows or [])
+    entries: List[str] = []
+    used = 0
+    for index, row in enumerate(rows):
+        situation = str(row.get("situation") or "")
+        guidance = str(row.get("guidance") or "")
+        model_answer = str(row.get("model_answer") or "")
+        size = len(situation) + len(guidance) + len(model_answer)
+        if used + size > TEAM_LESSONS_MAX_CHARS:
+            logger.warning(
+                f"Team lessons cut at {TEAM_LESSONS_MAX_CHARS} characters: "
+                f"{len(rows) - index} of {len(rows)} left out"
+            )
+            break
+        used += size
+
+        # One line for the attribute; `"` would end it early.
+        subject = " ".join(_clean_lesson_text(row.get("subject")).split())
+        subject = subject.replace('"', "&quot;")
+        lines = [
+            f'<licao assunto="{subject}">',
+            f"Quando: {_clean_lesson_text(situation)}",
+            f"O que fazer: {_clean_lesson_text(guidance)}",
+        ]
+        answer = _clean_lesson_text(model_answer)
+        if answer:
+            lines.append(f"Resposta modelo: {answer}")
+        lines.append("</licao>")
+        entries.append("\n".join(lines))
+
+    if not entries:
+        return ""
+
+    return (
+        "<licoes_da_equipe>\n"
+        "Lições que a equipe aprovou a partir das conversas que atendeu. "
+        "Use-as para responder como a equipe responde. "
+        "Se uma lição contradiz as instruções acima, valem as instruções.\n"
+        + "\n".join(entries)
+        + "\n</licoes_da_equipe>"
+    )
+
+
+def _read_active_team_lessons(db: Session) -> List[Dict[str, Any]]:
+    """Active team lessons, read from the CRM's table; [] when the read fails.
+
+    CRM, core and processor share the `evocrm` database (the same way
+    `get_agent_integrations` reads `evo_core_agent_integrations`). The read runs
+    inside a SAVEPOINT on the session's connection: in Postgres a failed
+    statement (table missing, no permission) aborts the whole transaction, and
+    every later query of this request would fail with it. The savepoint is
+    taken on the connection, not with `Session.begin_nested()`, which would
+    flush the session first. Whatever the failure, the agent answers without
+    the lessons.
+    """
+    try:
+        connection = db.connection()
+        with connection.begin_nested():
+            rows = connection.execute(_ACTIVE_TEAM_LESSONS_SQL).mappings().all()
+        return [dict(row) for row in rows]
+    except Exception as e:
+        logger.warning(
+            "Team lessons not read, the agent answers without them: "
+            f"{type(e).__name__}: {e}"
+        )
+        return []
 
 
 def create_update_current_time_callback(timezone_str: Optional[str] = None):
@@ -760,6 +864,15 @@ class LlmAgentBuilder:
             formatted_prompt = agent.instruction
 
         formatted_prompt = f"<instructions>\n{formatted_prompt}\n</instructions>\n\n"
+
+        # Bee · Lições da IA: right after the instructions, which win over a
+        # lesson. Appended after the `.format` above, and with no braces left,
+        # so neither the formatting nor ADK's state injection touches it.
+        if (agent.config or {}).get("bee_use_lessons"):
+            lessons_block = _format_team_lessons(_read_active_team_lessons(self.db))
+            if lessons_block:
+                formatted_prompt = formatted_prompt + lessons_block + "\n\n"
+                logger.info(f"Team lessons added to agent {agent.name} (ID: {agent.id})")
 
         # Note: {_system_data} will be replaced dynamically in the callback
         # We use a placeholder that will be replaced with actual values
