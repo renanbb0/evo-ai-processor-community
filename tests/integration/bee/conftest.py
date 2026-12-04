@@ -25,6 +25,7 @@ from src.bee import contexto as contexto_mod
 from src.bee import rotas
 from src.bee.config import cifrar, dica
 from src.bee.contexto import ContextoBee
+from src.bee.crm import CrmEvo
 from src.bee.erros import CredencialRecusada
 from src.bee.modelos import BaseBee, ConfiguracaoBee
 from src.bee.simulado import ClienteBeeSimulado
@@ -136,9 +137,125 @@ def clientes(bee) -> FabricaDeClientes:
     return FabricaDeClientes(bee)
 
 
+class CrmFalso:
+    """A API do CRM de mentira, atrás de um `httpx.MockTransport`: conversas, contatos, mensagens e notas internas.
+    Só atende quem manda um dos tokens de teste (como o CRM real, que vale a permissão de quem chamou)."""
+
+    BASE = "http://crm.teste"
+
+    def __init__(self):
+        self.contatos: dict[str, dict] = {}
+        self.conversas: dict[str, dict] = {}
+        self.mensagens: dict[str, list[dict]] = {}
+        self.pedidos: list[tuple[str, str, str]] = []    # (método, caminho, token)
+        self.notas: list[tuple[str, str, str]] = []      # (conversa, texto, token)
+        self.patches: list[tuple[str, dict]] = []
+        self.fora = False
+        self._seq = 1000
+
+    def com_contato(self, id_: str, nome: str, telefone: str | None = "+5585987654321", custom: dict | None = None,
+                    additional: dict | None = None) -> dict:
+        c = {"id": id_, "name": nome, "email": None, "phone_number": telefone, "custom_attributes": dict(custom or {}),
+             "additional_attributes": dict(additional or {})}
+        self.contatos[id_] = c
+        return c
+
+    def com_conversa(self, id_: str, contato_id: str, status: str = "open", assignee_id: str | None = None,
+                     inbox: str = "WhatsApp Comercial", ultima: int = 1764766800) -> dict:
+        c = {"id": id_, "status": status, "assignee_id": assignee_id, "contact_id": contato_id,
+             "inbox": {"id": 1, "name": inbox}, "last_activity_at": ultima}
+        self.conversas[id_] = c
+        self.mensagens.setdefault(id_, [])
+        return c
+
+    def com_mensagem(self, conversa_id: str, texto: str, tipo: str = "incoming", privada: bool = False) -> dict:
+        self._seq += 1
+        m = {"id": self._seq, "content": texto, "message_type": tipo, "private": privada,
+             "created_at": 1764766800 + self._seq, "sender": {"type": "contact" if tipo == "incoming" else "user"}}
+        self.mensagens.setdefault(conversa_id, []).append(m)
+        return m
+
+    def _conversa_json(self, c: dict) -> dict:
+        contato = self.contatos[c["contact_id"]]
+        return {**{k: v for k, v in c.items() if k != "contact_id"},
+                "contact": {k: contato[k] for k in ("id", "name", "email", "phone_number", "custom_attributes")}}
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        auth = req.headers.get("authorization", "")
+        token = auth[7:] if auth.startswith("Bearer ") else req.headers.get("api_access_token", "")
+        caminho = req.url.path.removeprefix("/api/v1")
+        self.pedidos.append((req.method, caminho, token))
+        if self.fora:
+            return httpx.Response(503, json={"error": "fora"})
+        if token not in PESSOAS:
+            return httpx.Response(401, json={"error": "invalid token"})
+        q = req.url.params
+        partes = caminho.strip("/").split("/")
+        if partes[0] == "conversations" and len(partes) == 1 and req.method == "GET":
+            return self._listar_conversas(q, PESSOAS[token])
+        if partes[0] == "conversations" and len(partes) >= 2:
+            c = self.conversas.get(partes[1])
+            if c is None:
+                return httpx.Response(404, json={"success": False, "error": {"code": "NOT_FOUND"}})
+            if len(partes) == 2 and req.method == "GET":
+                return httpx.Response(200, json={"success": True, "data": self._conversa_json(c)})
+            if partes[2:] == ["messages"] and req.method == "GET":
+                todas = self.mensagens[c["id"]]
+                antes = q.get("before")
+                if antes:
+                    todas = [m for m in todas if m["id"] < int(antes)]
+                return httpx.Response(200, json={"success": True, "data": todas[-20:]})
+            if partes[2:] == ["messages"] and req.method == "POST":
+                corpo = json.loads(req.content)
+                assert corpo["private"] is True and corpo["message_type"] == "outgoing"
+                self.notas.append((c["id"], corpo["content"], token))
+                return httpx.Response(200, json={"success": True, "data": self.com_mensagem(
+                    c["id"], corpo["content"], "outgoing", True)})
+        if partes[:2] == ["contacts", "search"]:
+            termo = (q.get("q") or "").lower()
+            achados = [c for c in self.contatos.values()
+                       if termo in c["name"].lower() or termo in (c["phone_number"] or "")]
+            return httpx.Response(200, json={"success": True, "data": achados})
+        if partes[0] == "contacts" and len(partes) == 2:
+            c = self.contatos.get(partes[1])
+            if c is None:
+                return httpx.Response(404, json={"success": False, "error": {"code": "NOT_FOUND"}})
+            if req.method == "PATCH":
+                corpo = json.loads(req.content)
+                self.patches.append((c["id"], corpo))
+                for chave in ("custom_attributes", "additional_attributes"):
+                    if chave in corpo:
+                        c[chave] = dict(corpo[chave])
+            return httpx.Response(200, json={"success": True, "data": c})
+        return httpx.Response(404, json={"error": "rota desconhecida no CRM falso"})
+
+    def _listar_conversas(self, q, quem: dict) -> httpx.Response:
+        status = q.get("status") or "open"
+        da_vez = [c for c in self.conversas.values() if c["status"] == status]
+        meu = quem.get("user_id")
+        contagem = {"mine_count": sum(1 for c in da_vez if c["assignee_id"] == meu),
+                    "unassigned_count": sum(1 for c in da_vez if c["assignee_id"] is None),
+                    "assigned_count": sum(1 for c in da_vez if c["assignee_id"] is not None),
+                    "all_count": len(da_vez)}
+        tipo = q.get("assignee_type") or "all"
+        if tipo == "unassigned":
+            da_vez = [c for c in da_vez if c["assignee_id"] is None]
+        elif tipo == "me":
+            da_vez = [c for c in da_vez if c["assignee_id"] == meu]
+        da_vez.sort(key=lambda c: c["last_activity_at"])
+        return httpx.Response(200, json={"success": True, "data": [self._conversa_json(c) for c in da_vez[:25]],
+                                         "meta": {"total_count": contagem, "current_page": 1}})
+
+
 @pytest.fixture
-def ctx(fabrica, clientes, relogio):
-    c = ContextoBee(fabrica=fabrica, criar_cliente=clientes, agora=relogio, dormir=Esperas())
+def crm() -> CrmFalso:
+    return CrmFalso()
+
+
+@pytest.fixture
+def ctx(fabrica, clientes, relogio, crm):
+    c = ContextoBee(fabrica=fabrica, criar_cliente=clientes, agora=relogio, dormir=Esperas(),
+                    crm=lambda p: CrmEvo(p, CrmFalso.BASE, transporte=httpx.MockTransport(crm)))
     contexto_mod.trocar(c)
     yield c
     contexto_mod.trocar(None)

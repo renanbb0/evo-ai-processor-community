@@ -18,6 +18,9 @@ STATUS = {
     "ESTADO_BEE_MUDOU": 409,
     "ACAO_INDISPONIVEL": 409,
     "ACAO_DESLIGADA": 422,
+    # fora do contrato (avisados no relatório): a API do CRM não respondeu; defeito inesperado no processador
+    "CRM_INDISPONIVEL": 502,
+    "ERRO_INTERNO": 500,
 }
 
 

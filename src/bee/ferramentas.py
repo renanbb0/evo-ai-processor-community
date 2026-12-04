@@ -44,6 +44,15 @@ FERRAMENTA_POR_TIPO = {
     "desbloquear_entregador_loja": "unblock_deliveryman_from_merchant",
 }
 TIPOS_ACAO = tuple(FERRAMENTA_POR_TIPO)
+# como a resposta fala de cada tipo ("A ação liberar pedido está desligada neste CRM.")
+ROTULO_ACAO = {
+    "liberar_pedido": "liberar pedido", "voltar_para_busca": "voltar pedido para a busca",
+    "iniciar_entrega": "iniciar entrega", "mudar_status_pedido": "mudar o status do pedido",
+    "cancelar_pedido": "cancelar pedido", "finalizar_pedido": "finalizar pedido",
+    "anotar_entregador": "anotar no cadastro do entregador", "anotar_loja": "anotar na ficha da loja",
+    "atualizar_cadastro_entregador": "atualizar o cadastro do entregador",
+    "bloquear_entregador_loja": "bloquear entregador na loja", "desbloquear_entregador_loja": "desbloquear entregador na loja",
+}
 TIPOS_DE_PEDIDO = {"liberar_pedido", "voltar_para_busca", "iniciar_entrega", "mudar_status_pedido",
                    "cancelar_pedido", "finalizar_pedido"}
 

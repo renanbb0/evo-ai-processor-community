@@ -10,17 +10,19 @@ Nenhum GET chama a Bee.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.exceptions import HTTPException, RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
 
-from src.bee import chamadas, config, contexto
+from src.bee import chamadas, config, contexto, servico
 from src.bee.contexto import Pessoa
 from src.bee.erros import ErroApi
 
@@ -188,3 +190,105 @@ async def listar_chamadas(request: Request, p: Pessoa = Depends(administradora),
     cfg = config.carregar(s)
     falta = chamadas.segundos_para_reabrir(s, cfg, contexto.obter().agora())
     return resposta(itens, meta_lista(pagina, por_pagina, total, disjuntor_segundos=falta))
+
+
+# ====================================================================== agente (qualquer pessoa autenticada)
+
+INTERVALO_VIVO = 15.0   # segundos entre os ": ainda aqui" do fluxo (proxy e navegador não fecham a ligação)
+_TAREFAS: set[asyncio.Task] = set()   # perguntas em andamento no fluxo (terminam mesmo se a tela fechar)
+
+
+def _sim(valor: str | None) -> bool:
+    return (valor or "").strip().lower() in ("1", "true", "sim", "yes")
+
+
+def _uuid_ou_422(valor: str | None, campo: str) -> str | None:
+    if valor in (None, ""):
+        return None
+    if not servico._UUID.match(valor.strip()):
+        raise ErroApi("VALIDATION_ERROR", "Confira o filtro.", {campo: "UUID"})
+    return valor.strip().lower()
+
+
+@router.get("/agente")
+async def estado_do_agente(p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    return resposta(servico.estado(s, contexto.obter()))
+
+
+@router.post("/agente/perguntas")
+async def perguntar(request: Request, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    texto, conversation_id, sessao_id = servico.validar_pergunta(await corpo_json(request))
+    pergunta = await servico.perguntar(s, contexto.obter(), p, texto=texto, conversation_id=conversation_id,
+                                       sessao_id=sessao_id)
+    return resposta(servico.serializar(s, pergunta), status=201)
+
+
+def _evento(nome: str, dados: Any) -> str:
+    return f"event: {nome}\ndata: {json.dumps(dados, ensure_ascii=False)}\n\n"
+
+
+@router.post("/agente/perguntas/fluxo")
+async def perguntar_em_fluxo(request: Request, p: Pessoa = Depends(pessoa)):
+    """A mesma pergunta, com os passos chegando enquanto a resposta não fica pronta. O corpo inválido volta como
+    422 comum; o que der errado depois de começar vem no `event: erro`, com o corpo de erro do contrato."""
+    texto, conversation_id, sessao_id = servico.validar_pergunta(await corpo_json(request))
+    ctx = contexto.obter()
+    fila: asyncio.Queue = asyncio.Queue()
+
+    async def trabalhar() -> None:
+        s = ctx.fabrica()
+        try:
+            pergunta = await servico.perguntar(
+                s, ctx, p, texto=texto, conversation_id=conversation_id, sessao_id=sessao_id,
+                aviso=lambda t: fila.put_nowait(("passo", {"texto": t})))
+            fila.put_nowait(("resposta", servico.serializar(s, pergunta)))
+        except ErroApi as e:
+            fila.put_nowait(("erro", corpo_de_erro(e)))
+        except Exception as e:  # defeito: a tela recebe um erro em vez de ficar esperando
+            log.error("o Agente da Bee falhou numa pergunta em fluxo: %s", type(e).__name__)
+            fila.put_nowait(("erro", corpo_de_erro(ErroApi(
+                "ERRO_INTERNO", "O agente não conseguiu responder. Tente de novo.", status=500))))
+        finally:
+            s.close()
+
+    tarefa = asyncio.create_task(trabalhar())
+    _TAREFAS.add(tarefa)
+    tarefa.add_done_callback(_TAREFAS.discard)
+
+    async def eventos() -> AsyncIterator[str]:
+        while True:
+            try:
+                nome, dados = await asyncio.wait_for(fila.get(), timeout=INTERVALO_VIVO)
+            except asyncio.TimeoutError:
+                yield ": ainda aqui\n\n"
+                continue
+            yield _evento(nome, dados)
+            if nome in ("resposta", "erro"):
+                return
+
+    return StreamingResponse(eventos(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.get("/agente/perguntas")
+async def historico(request: Request, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    pagina, por_pagina = paginacao(request, padrao=20, maximo=50)
+    conversation_id = _uuid_ou_422(request.query_params.get("conversation_id"), "conversation_id")
+    itens, total = servico.listar(s, conversation_id=conversation_id,
+                                  user_id=p.id if _sim(request.query_params.get("minhas")) else None,
+                                  pagina=pagina, por_pagina=por_pagina)
+    return resposta(itens, meta_lista(pagina, por_pagina, total))
+
+
+@router.get("/agente/sessoes")
+async def sessoes(request: Request, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    pagina, por_pagina = paginacao(request, padrao=20, maximo=50)
+    conversation_id = _uuid_ou_422(request.query_params.get("conversation_id"), "conversation_id")
+    itens, total = servico.listar_sessoes(s, user_id=p.id, conversation_id=conversation_id, pagina=pagina,
+                                          por_pagina=por_pagina)
+    return resposta(itens, meta_lista(pagina, por_pagina, total))
+
+
+@router.get("/agente/sessoes/{sessao_id}")
+async def uma_sessao(sessao_id: str, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    return resposta(servico.obter_sessao(s, user_id=p.id, sessao_id=sessao_id.strip().lower()))
