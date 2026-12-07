@@ -230,7 +230,7 @@ def _de_resultado(entendimento: str, x: Execucao, r: Resultado) -> Desfecho:
 
 
 def _ia_disponivel(s: Session, ctx: ContextoBee, cfg: config.ConfigBee) -> Any | None:
-    """A IA da configuração (chave guardada no processador, ativa, e modelo), ou None. Não chama a IA."""
+    """A IA do par da configuração (ou, sem par, da IA do CRM), com a chave ativa; ou None. Não chama a IA."""
     return ia.obter(s, ctx, cfg)
 
 
@@ -459,10 +459,12 @@ async def aplicar_enriquecimento(s: Session, ctx: ContextoBee, pessoa: Pessoa, p
 def estado(s: Session, ctx: ContextoBee) -> dict:
     """O que o agente consegue fazer agora. Tirado da configuração e do registro de chamadas: não chama a Bee."""
     cfg = config.carregar(s)
-    tem_ia = _ia_disponivel(s, ctx, cfg) is not None
+    ia_agente = _ia_disponivel(s, ctx, cfg)
+    tem_ia = ia_agente is not None
+    modelo = (getattr(ia_agente, "nome", None) or cfg.ia_modelo) if tem_ia else None
     return {
         "bee": chamadas.estado(s, cfg, ctx.agora()),
-        "ia": {"disponivel": tem_ia, "modelo": cfg.ia_modelo if tem_ia else None},
+        "ia": {"disponivel": tem_ia, "modelo": modelo},
         "leituras_por_pergunta": cfg.leituras_com_ia if tem_ia else cfg.leituras_por_comando,
         "acoes_liberadas": list(cfg.acoes_liberadas),
         "exemplos": [{"pergunta": p, "explicacao": o_que, "na_conversa": so_conversa, "pronta": pronta}

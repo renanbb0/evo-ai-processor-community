@@ -1,7 +1,8 @@
 """O Agente da Bee com a IA: a pergunta em texto livre vira leituras (as mesmas de `leituras.py` e `crm.py`) e uma
-resposta curta (portado do CRM operacional, `agente/ia.py`). Só é usado quando a configuração tem a chave de IA
-(`ia_api_key_id`, uma chave guardada no processador) e o modelo (`ia_modelo`); sem elas, o agente entende os
-pedidos diretos de `comandos.py`.
+resposta curta (portado do CRM operacional, `agente/ia.py`). A IA é o par chave e modelo da configuração
+(`ia_api_key_id`, uma chave guardada no processador, e `ia_modelo`); os dois nulos querem dizer "o par da IA do
+CRM", o mesmo de todos os agentes com IA (`llm` e `task`). Sem par, o agente entende os pedidos diretos de
+`comandos.py`.
 
 - A IA NÃO age: ela pede ferramentas e o código executa, com o mesmo teto de leituras na Bee, o mesmo registro e
   o mesmo filtro de dados de sempre. Mudança na Bee só por `propor_acao`, que cria o cartão para uma pessoa
@@ -25,6 +26,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from src.bee import comandos
@@ -186,23 +188,60 @@ def _motivo(e: Exception, chave: str) -> str:
     return texto
 
 
-def _ia_padrao(s: Session, cfg: ConfigBee) -> IALiteLLM | None:
-    """A IA da configuração: a chave guardada no processador (tabela de chaves), o provedor dela e o modelo."""
-    if not cfg.ia_api_key_id or not cfg.ia_modelo:
+# O par da IA do CRM (tela /configuracoes/ia): a chave ativa e o modelo comuns a todos os agentes com IA. Mesma
+# regra da tela: agente sem chave, com chave apagada ou inativa não conta; pares diferentes = não há par comum.
+_PARES_DOS_AGENTES = text("""
+    SELECT DISTINCT a.api_key_id::text AS chave, COALESCE(a.model, '') AS modelo
+      FROM evo_core_agents a
+      JOIN evo_core_api_keys k ON k.id = a.api_key_id
+     WHERE a.type IN ('llm', 'task') AND COALESCE(k.is_active, TRUE)
+     LIMIT 2
+""")
+
+
+def par_do_crm(s: Session) -> tuple[str, str] | None:
+    """O par da IA do CRM, ou None (nenhum agente com IA, pares diferentes ou modelo em branco). Só lê o banco,
+    num ponto de salvamento: se as tabelas da Evo faltarem, a sessão segue usável."""
+    try:
+        with s.begin_nested():
+            pares = s.execute(_PARES_DOS_AGENTES).all()
+    except Exception as e:  # noqa: BLE001 - sem o par, o agente segue com os pedidos diretos
+        log.warning("o par da IA do CRM não pôde ser lido: %s", type(e).__name__)
         return None
+    if len(pares) != 1 or not pares[0].modelo.strip():
+        return None
+    return pares[0].chave, pares[0].modelo.strip()
+
+
+def par_da_ia(s: Session, cfg: ConfigBee) -> tuple[str, str] | None:
+    """(chave, modelo) que o agente usa: o da configuração; os dois nulos, o da IA do CRM. Um só dos dois (a tela e
+    o PUT não deixam) não vale."""
+    if cfg.ia_api_key_id and cfg.ia_modelo:
+        return cfg.ia_api_key_id, cfg.ia_modelo
+    if not cfg.ia_api_key_id and not cfg.ia_modelo:
+        return par_do_crm(s)
+    return None
+
+
+def _ia_padrao(s: Session, cfg: ConfigBee) -> IALiteLLM | None:
+    """A IA do par (`par_da_ia`): a chave guardada no processador (tabela de chaves), o provedor dela e o modelo."""
+    par = par_da_ia(s, cfg)
+    if par is None:
+        return None
+    chave_texto, nome_modelo = par
     try:
         from src.services.apikey_service import get_api_key, get_decrypted_api_key  # noqa: PLC0415
         from src.utils.llm_model_routing import normalize_model_for_provider  # noqa: PLC0415
 
-        chave_id = uuid.UUID(cfg.ia_api_key_id)
+        chave_id = uuid.UUID(chave_texto)
         linha = get_api_key(s, chave_id)
         if linha is None or not linha.is_active:
             return None
         chave = get_decrypted_api_key(s, chave_id)
         if not chave:
             return None
-        modelo, extras = normalize_model_for_provider(cfg.ia_modelo, linha.provider)
-        return IALiteLLM(modelo, chave, extras, nome=cfg.ia_modelo)
+        modelo, extras = normalize_model_for_provider(nome_modelo, linha.provider)
+        return IALiteLLM(modelo, chave, extras, nome=nome_modelo)
     except Exception as e:  # noqa: BLE001 - sem IA o agente segue com os pedidos diretos
         s.rollback()
         log.warning("a chave de IA do Agente da Bee não pôde ser lida: %s", type(e).__name__)
