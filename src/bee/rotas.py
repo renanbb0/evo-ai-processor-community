@@ -22,9 +22,9 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
 
-from src.bee import chamadas, config, contexto, servico
+from src.bee import acoes, chamadas, config, contexto, servico
 from src.bee.contexto import Pessoa
-from src.bee.erros import ErroApi
+from src.bee.erros import ErroApi, corpo_de_erro
 
 log = logging.getLogger("src.bee")
 
@@ -33,10 +33,6 @@ log = logging.getLogger("src.bee")
 
 def resposta(data: Any, meta: dict | None = None, status: int = 200) -> JSONResponse:
     return JSONResponse({"success": True, "data": data, "meta": meta}, status_code=status)
-
-
-def corpo_de_erro(e: ErroApi) -> dict:
-    return {"success": False, "error": {"code": e.codigo, "message": e.mensagem, "details": e.details}}
 
 
 def resposta_de_erro(e: ErroApi) -> JSONResponse:
@@ -292,3 +288,40 @@ async def sessoes(request: Request, p: Pessoa = Depends(pessoa), s: Session = De
 @router.get("/agente/sessoes/{sessao_id}")
 async def uma_sessao(sessao_id: str, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
     return resposta(servico.obter_sessao(s, user_id=p.id, sessao_id=sessao_id.strip().lower()))
+
+
+@router.post("/agente/perguntas/{pergunta_id}/aplicar-enriquecimento")
+async def aplicar_enriquecimento(pergunta_id: str, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    return resposta(await servico.aplicar_enriquecimento(s, contexto.obter(), p, pergunta_id.strip()))
+
+
+# ====================================================================== ações (qualquer pessoa autenticada)
+
+@router.get("/acoes")
+async def listar_acoes(request: Request, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    pagina, por_pagina = paginacao(request, padrao=20, maximo=50)
+    conversation_id = _uuid_ou_422(request.query_params.get("conversation_id"), "conversation_id")
+    situacao = (request.query_params.get("situacao") or "").strip() or None
+    if situacao is not None and situacao not in acoes.SITUACOES:
+        raise ErroApi("VALIDATION_ERROR", "Confira o filtro.", {"situacao": " | ".join(acoes.SITUACOES)})
+    itens, total = acoes.listar(s, conversation_id=conversation_id, situacao=situacao, pagina=pagina,
+                                por_pagina=por_pagina)
+    return resposta(itens, meta_lista(pagina, por_pagina, total))
+
+
+@router.get("/acoes/{acao_id}")
+async def uma_acao(acao_id: str, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    return resposta(acoes.obter(s, acao_id.strip()))
+
+
+@router.post("/acoes/{acao_id}/confirmar")
+async def confirmar_acao(acao_id: str, request: Request, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    """A única rota que escreve na Bee. A mesma `Idempotency-Key` devolve a mesma resposta, sem tocar na Bee."""
+    status, corpo = await acoes.confirmar(s, contexto.obter(), p, acao_id.strip(),
+                                          request.headers.get("idempotency-key"))
+    return JSONResponse(corpo, status_code=status)
+
+
+@router.post("/acoes/{acao_id}/cancelar")
+async def cancelar_acao(acao_id: str, p: Pessoa = Depends(pessoa), s: Session = Depends(sessao)):
+    return resposta(await acoes.cancelar(s, contexto.obter(), p, acao_id.strip()))

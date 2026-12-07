@@ -283,7 +283,9 @@ def _leitura(o: str, t: str, ctx: Contexto) -> Comando | Esclarecer | None:
         return Comando("crm_ler_conversa")
     m = VINCULAR.search(t)
     if m and not PEDIDO.search(t):
-        return Comando("crm_vincular", {"id": m[1] or m[2]})
+        # o tipo dito na frase vale para o contato que ainda não tem tipo ("vincular à loja 482193")
+        tipo = "entregador" if re.search(r"\bentregador", t) else "loja" if re.search(r"\bloja\b", t) else None
+        return Comando("crm_vincular", {"id": m[1] or m[2], **({"tipo": tipo} if tipo else {})})
     if ANOTACOES.search(t):
         alvo = _alvo(t, ctx)
         if alvo is None:

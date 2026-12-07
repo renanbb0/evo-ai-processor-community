@@ -157,6 +157,8 @@ class CrmFalso:
         self.notas: list[tuple[str, str, str]] = []      # (conversa, texto, token)
         self.patches: list[tuple[str, dict]] = []
         self.fora = False
+        self.notas_fora = False                            # só a nota interna falha (503)
+        self.patch_fora = False                            # só a gravação no contato falha (503)
         self._seq = 1000
 
     def com_contato(self, id_: str, nome: str, telefone: str | None = "+5585987654321", custom: dict | None = None,
@@ -212,6 +214,8 @@ class CrmFalso:
                     todas = [m for m in todas if m["id"] < int(antes)]
                 return httpx.Response(200, json={"success": True, "data": todas[-20:]})
             if partes[2:] == ["messages"] and req.method == "POST":
+                if self.notas_fora:
+                    return httpx.Response(503, json={"success": False})
                 corpo = json.loads(req.content)
                 assert corpo["private"] is True and corpo["message_type"] == "outgoing"
                 self.notas.append((c["id"], corpo["content"], token))
@@ -227,6 +231,8 @@ class CrmFalso:
             if c is None:
                 return httpx.Response(404, json={"success": False, "error": {"code": "NOT_FOUND"}})
             if req.method == "PATCH":
+                if self.patch_fora:
+                    return httpx.Response(503, json={"success": False})
                 corpo = json.loads(req.content)
                 self.patches.append((c["id"], corpo))
                 for chave in ("custom_attributes", "additional_attributes"):

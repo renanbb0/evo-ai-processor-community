@@ -38,8 +38,10 @@ class ClienteBeeSimulado:
         self.entregadores[id_] = d
         return d
 
-    def com_loja(self, id_: str, nome="Farmácia Vida", status="active", abertas=3, franquia=FRANQUIA_A) -> dict:
-        d = {"id": id_, "name": nome, "status": status, "open_deliveries": abertas, "franchise": dict(franquia)}
+    def com_loja(self, id_: str, nome="Farmácia Vida", status="active", abertas=3, franquia=FRANQUIA_A,
+                 **extra) -> dict:
+        d = {"id": id_, "name": nome, "status": status, "open_deliveries": abertas, "franchise": dict(franquia),
+             **extra}
         self.lojas[id_] = d
         return d
 

@@ -35,6 +35,11 @@ class ErroApi(Exception):
         self.status = status or STATUS.get(codigo, 400)
 
 
+def corpo_de_erro(e: ErroApi) -> dict:
+    """O corpo de erro do contrato (as chaves nulas presentes)."""
+    return {"success": False, "error": {"code": e.codigo, "message": e.mensagem, "details": e.details}}
+
+
 def validacao(mensagem: str, campos: dict[str, str]) -> ErroApi:
     return ErroApi("VALIDATION_ERROR", mensagem, campos)
 

@@ -107,14 +107,19 @@ class CrmEvo:
         await self._pedir("POST", f"/conversations/{conversation_id}/messages",
                           json={"content": texto, "message_type": "outgoing", "private": True})
 
-    async def atualizar_contato(self, contact_id: str, custom: dict, additional: dict) -> dict:
-        """Relê o contato e mescla: só as chaves daqui mudam; o resto dos atributos fica como está."""
+    async def atualizar_contato(self, contact_id: str, custom: dict, additional: dict | None = None, *,
+                                additional_se_vazio: dict | None = None) -> dict:
+        """Relê o contato e mescla (o PATCH troca o objeto inteiro): só as chaves daqui mudam; o resto dos atributos
+        fica como está. `additional_se_vazio` só preenche o que, relido agora, ainda está vazio."""
         atual = await self.contato(contact_id)
         corpo: dict[str, Any] = {}
         if custom:
             corpo["custom_attributes"] = {**(atual.get("custom_attributes") or {}), **custom}
-        if additional:
-            corpo["additional_attributes"] = {**(atual.get("additional_attributes") or {}), **additional}
+        extra = dict(additional or {})
+        atuais = atual.get("additional_attributes") or {}
+        extra.update({k: v for k, v in (additional_se_vazio or {}).items() if atuais.get(k) in (None, "")})
+        if extra:
+            corpo["additional_attributes"] = {**atuais, **extra}
         if not corpo:
             return atual
         d = self._dados(await self._pedir("PATCH", f"/contacts/{contact_id}", json=corpo))

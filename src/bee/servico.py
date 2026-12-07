@@ -30,14 +30,14 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from src.bee import chamadas, comandos, config, crm, ia, leituras
+from src.bee import acoes, chamadas, comandos, config, crm, enriquecimento, ia, leituras
 from src.bee import formato as f
 from src.bee.config import iso
 from src.bee.contexto import ContextoBee, Pessoa
 from src.bee.erros import ErroApi, validacao
-from src.bee.ferramentas import ROTULO_ACAO, ROTULO_STATUS_PEDIDO
+from src.bee.ferramentas import ROTULO_STATUS_PEDIDO
 from src.bee.leituras import GRUPOS_DE_STATUS, Contato, Execucao, Falha, PedidoInvalido, Resultado
-from src.bee.modelos import PerguntaAgente, SessaoAgente
+from src.bee.modelos import AcaoBee, PerguntaAgente, SessaoAgente
 
 log = logging.getLogger("src.bee")
 
@@ -47,9 +47,6 @@ MAX_TURNOS_DE_MEMORIA = ia.MAX_TURNOS_DE_MEMORIA
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 SEM_BEE = ("A ligação com a Bee ainda não foi feita. Quem administra o CRM configura em Configurações › "
            "Integrações › Bee Delivery; depois disso eu consigo consultar.")
-SO_NA_CONVERSA = ("Para mudar algo na Bee, abra a conversa do contato e peça por lá: a ação fica registrada na "
-                  "conversa e só acontece depois que uma pessoa confirma.")
-AINDA_NAO = "Esta parte do Agente da Bee ainda não está disponível neste servidor."
 
 # (pergunta, o que faz, só faz sentido dentro de uma conversa, pode ser clicada como está). Os números são de
 # mentira de propósito: exemplo com número serve de modelo, não vira botão. Os mesmos do mock do front.
@@ -136,17 +133,6 @@ def fora_do_alcance(x: Execucao, assunto: Any) -> Resultado:
     return Resultado(texto, [], sugestoes, {"pode_fazer": False, "motivo": texto})
 
 
-async def _propor(x: Execucao, tipo: str, parametros: dict) -> Resultado:
-    """Cria o cartão da ação (1º tempo). Nada muda na Bee: quem muda é a confirmação de uma pessoa."""
-    if x.conversa_id is None or x.contato is None:
-        raise PedidoInvalido(SO_NA_CONVERSA)
-    if tipo not in x.cfg.acoes_liberadas:
-        return Resultado(f"A ação “{ROTULO_ACAO.get(tipo, tipo)}” está desligada neste CRM. Quem administra pode "
-                         "ligá-la em Configurações › Integrações › Bee Delivery. Nada mudou na Bee.", [], [],
-                         {"acao": None, "desligada": True})
-    raise Falha(AINDA_NAO)
-
-
 async def executar(x: Execucao, nome: str, a: dict) -> Resultado:
     """Uma ferramenta do agente (leitura, ou a proposta de ação). É o mesmo caminho para o comando direto e
     para a IA. Levanta `Falha` (não deu agora) ou `PedidoInvalido` (faltou ou veio errado um dado)."""
@@ -193,10 +179,12 @@ async def executar(x: Execucao, nome: str, a: dict) -> Resultado:
         return await crm.resumo(x)
     if nome == "crm_buscar_contato":
         return await crm.buscar_contato(x, a.get("q"))
-    if nome in ("crm_ler_conversa", "crm_vincular"):
-        raise Falha(AINDA_NAO)
+    if nome == "crm_ler_conversa":
+        return await enriquecimento.ler_conversa(x)
+    if nome == "crm_vincular":
+        return await enriquecimento.vincular(x, a.get("id"), a.get("tipo"))
     if nome == "propor_acao":
-        raise Falha(AINDA_NAO)
+        return await acoes.propor(x, a.get("tipo"), a.get("parametros"))
     raise PedidoInvalido(f"A ferramenta {nome} não existe.")
 
 
@@ -311,7 +299,7 @@ async def perguntar(s: Session, ctx: ContextoBee, pessoa: Pessoa, *, texto: str,
     try:
         if isinstance(entendido, comandos.Acao):
             avisar(ia.descrever("propor_acao", {}))
-            d = _de_resultado("comando", x, await _propor(x, entendido.tipo, entendido.parametros))
+            d = _de_resultado("comando", x, await acoes.propor(x, entendido.tipo, entendido.parametros))
         elif isinstance(entendido, comandos.Comando) and not palpite:
             avisar(ia.descrever(entendido.ferramenta, entendido.argumentos))
             d = _de_resultado("comando", x, await executar(x, entendido.ferramenta, entendido.argumentos))
@@ -401,11 +389,13 @@ def _contato(contact_id: str | None, nome: str | None) -> dict | None:
 
 
 def serializar(s: Session, p: PerguntaAgente) -> dict:
+    acao = s.get(AcaoBee, p.acao_id) if p.acao_id else None
     return {
         "id": p.id, "sessao_id": p.sessao_id, "texto": p.texto, "conversation_id": p.conversation_id,
         "contato": _contato(p.contact_id, p.contato_nome), "pedida_por": p.pedida_por, "pedida_em": iso(p.pedida_em),
         "entendimento": p.entendimento, "situacao": p.situacao, "resposta": p.resposta, "blocos": p.blocos or [],
-        "sugestoes": p.sugestoes or [], "acao": None, "enriquecimento": p.enriquecimento or None,
+        "sugestoes": p.sugestoes or [], "acao": acoes.serializar(acao) if acao is not None else None,
+        "enriquecimento": p.enriquecimento or None,
         "leituras_bee": p.leituras_bee or 0, "duracao_ms": p.duracao_ms or 0,
     }
 
@@ -449,6 +439,21 @@ def obter_sessao(s: Session, *, user_id: str, sessao_id: str) -> dict:
     perguntas = s.execute(select(PerguntaAgente).where(PerguntaAgente.sessao_id == sessao.id)
                           .order_by(PerguntaAgente.pedida_em, PerguntaAgente.id)).scalars().all()
     return {**serializar_sessao(sessao), "itens": [serializar(s, p) for p in perguntas]}
+
+
+async def aplicar_enriquecimento(s: Session, ctx: ContextoBee, pessoa: Pessoa, pergunta_id: str) -> dict:
+    """Grava no contato o enriquecimento guardado na pergunta (relê o contato e mescla), com o token de quem
+    pediu. Já aplicado devolve a mesma resposta; pergunta sem enriquecimento é 422. Não chama a Bee."""
+    p = s.get(PerguntaAgente, pergunta_id.lower()) if _UUID.match(pergunta_id or "") else None
+    if p is None:
+        raise ErroApi("NOT_FOUND", "Pergunta do agente não encontrada.")
+    if not p.enriquecimento:
+        raise validacao("Esta pergunta não tem o que aplicar no contato.", {"enriquecimento": "não existe"})
+    if not p.enriquecimento.get("aplicado"):
+        await enriquecimento.aplicar(crm.criar(ctx, pessoa), p.enriquecimento)
+        p.enriquecimento = {**p.enriquecimento, "aplicado": True}
+        s.commit()
+    return serializar(s, p)
 
 
 def estado(s: Session, ctx: ContextoBee) -> dict:

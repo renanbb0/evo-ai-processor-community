@@ -97,17 +97,19 @@ def test_dentro_da_conversa_ele_e_o_contato():
 
 
 def test_a_pessoa_diz_qual_e_o_cadastro_do_contato():
-    assert comando("vincular ao entregador 123", SEM_VINCULO) == Comando("crm_vincular", {"id": "123"})
+    ao_entregador = Comando("crm_vincular", {"id": "123", "tipo": "entregador"})
+    assert comando("vincular ao entregador 123", SEM_VINCULO) == ao_entregador
     assert comando("Vincule esse contato ao nº 77", SEM_VINCULO) == Comando("crm_vincular", {"id": "77"})
     assert comando("o ID dele é 45218", SEM_VINCULO) == Comando("crm_vincular", {"id": "45218"})
-    assert comando("vincular à loja 55", LOJA) == Comando("crm_vincular", {"id": "55"})
+    assert comando("vincular à loja 55", LOJA) == Comando("crm_vincular", {"id": "55", "tipo": "loja"})
     # pergunta sobre o que já aconteceu não vincula nada; "pelo que ele disse" é ler a conversa
     assert comando("quem vinculou o entregador 123?", NA_CONVERSA) == Comando("bee_entregador", {"id": "123"})
     assert comando("vincular pelo ID que ele informou", SEM_VINCULO) == Comando("crm_ler_conversa")
     # número solto numa conversa de contato sem cadastro: é quase sempre o dele. Lê a ficha (o vínculo vira
     # sugestão, ver test_agente) e a sugestão "vincular ao entregador 45218" vincula
     assert comando("45218", SEM_VINCULO) == Comando("bee_entregador", {"id": "45218", "sugerir_vinculo": True})
-    assert comando("vincular ao entregador 45218", SEM_VINCULO) == Comando("crm_vincular", {"id": "45218"})
+    ao_entregador = Comando("crm_vincular", {"id": "45218", "tipo": "entregador"})
+    assert comando("vincular ao entregador 45218", SEM_VINCULO) == ao_entregador
 
 
 def test_numero_com_tamanho_de_telefone_ou_cpf_nao_vira_consulta_de_pedido():
